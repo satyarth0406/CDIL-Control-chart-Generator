@@ -73,6 +73,128 @@ def extract_numeric_columns(dataframe: pd.DataFrame) -> list[str]:
     return valid_cols
 
 
+def estimate_sigma(lower_limit: float, center_line: float, upper_limit: float) -> float:
+    upper_dist = abs(upper_limit - center_line)
+    lower_dist = abs(center_line - lower_limit)
+    if upper_dist > 0 and lower_dist > 0:
+        return ((upper_dist + lower_dist) / 2.0) / 3.0
+    if upper_dist > 0:
+        return upper_dist / 3.0
+    if lower_dist > 0:
+        return lower_dist / 3.0
+    if upper_limit > lower_limit:
+        return (upper_limit - lower_limit) / 6.0
+    return 0.0
+
+
+def detect_all_7_rules(
+    values: np.ndarray,
+    lower_limit: float,
+    center_line: float,
+    upper_limit: float,
+    enabled_rules: dict[int, bool],
+    same_side_run: int = 9,
+    alt_run: int = 14,
+    within_1s_run: int = 15,
+) -> tuple[list[list[str]], np.ndarray]:
+    """
+    Evaluates Rules 1 through 7:
+      Rule 1: 1 point beyond lower/upper limit (3-sigma)
+      Rule 2: N consecutive points on same side of CL (default 9, configurable 7-9)
+      Rule 3: 6 consecutive points trending strictly up or down
+      Rule 4: 2 of 3 consecutive points beyond 2-sigma on same side of CL
+      Rule 5: 4 of 5 consecutive points beyond 1-sigma on same side of CL
+      Rule 6: N consecutive points alternating up and down (default 14)
+      Rule 7: N consecutive points within 1-sigma of CL on either side (default 15)
+    """
+    vals = np.asarray(values, dtype=float)
+    n_pts = len(vals)
+    rules_hit: list[set[str]] = [set() for _ in range(n_pts)]
+    sigma = estimate_sigma(lower_limit, center_line, upper_limit)
+
+    # Rule 1: Beyond lower/upper limit
+    if enabled_rules.get(1, True):
+        for i, v in enumerate(vals):
+            if v > upper_limit or v < lower_limit:
+                rules_hit[i].add("Rule 1: Beyond Limit")
+
+    # Rule 2: Consecutive points on the same side of CL
+    if enabled_rules.get(2, True) and n_pts >= same_side_run:
+        for start in range(n_pts - same_side_run + 1):
+            window = vals[start : start + same_side_run]
+            if np.all(window > center_line) or np.all(window < center_line):
+                for idx in range(start, start + same_side_run):
+                    rules_hit[idx].add(f"Rule 2: {same_side_run} Same Side of CL")
+
+    # Rule 3: 6 consecutive points strictly increasing or decreasing
+    if enabled_rules.get(3, True) and n_pts >= 6:
+        diffs = np.diff(vals)
+        for start in range(n_pts - 5):
+            w_diffs = diffs[start : start + 5]
+            if np.all(w_diffs > 0) or np.all(w_diffs < 0):
+                for idx in range(start, start + 6):
+                    rules_hit[idx].add("Rule 3: 6 Trending Points")
+
+    # Rule 4: 2 out of 3 consecutive points beyond 2-sigma (same side of CL)
+    if enabled_rules.get(4, True) and sigma > 0 and n_pts >= 3:
+        upper_2s = center_line + 2.0 * sigma
+        lower_2s = center_line - 2.0 * sigma
+        above_2s = vals > upper_2s
+        below_2s = vals < lower_2s
+        for start in range(n_pts - 2):
+            w_above = above_2s[start : start + 3]
+            w_below = below_2s[start : start + 3]
+            if np.sum(w_above) >= 2:
+                for offset in np.where(w_above)[0]:
+                    rules_hit[start + int(offset)].add("Rule 4: 2 of 3 Beyond 2σ")
+            if np.sum(w_below) >= 2:
+                for offset in np.where(w_below)[0]:
+                    rules_hit[start + int(offset)].add("Rule 4: 2 of 3 Beyond 2σ")
+
+    # Rule 5: 4 out of 5 consecutive points beyond 1-sigma (same side of CL)
+    if enabled_rules.get(5, False) and sigma > 0 and n_pts >= 5:
+        upper_1s = center_line + 1.0 * sigma
+        lower_1s = center_line - 1.0 * sigma
+        above_1s = vals > upper_1s
+        below_1s = vals < lower_1s
+        for start in range(n_pts - 4):
+            w_above = above_1s[start : start + 5]
+            w_below = below_1s[start : start + 5]
+            if np.sum(w_above) >= 4:
+                for offset in np.where(w_above)[0]:
+                    rules_hit[start + int(offset)].add("Rule 5: 4 of 5 Beyond 1σ")
+            if np.sum(w_below) >= 4:
+                for offset in np.where(w_below)[0]:
+                    rules_hit[start + int(offset)].add("Rule 5: 4 of 5 Beyond 1σ")
+
+    # Rule 6: Consecutive points alternating up and down
+    if enabled_rules.get(6, False) and n_pts >= alt_run:
+        diffs = np.diff(vals)
+        signs = np.sign(diffs)
+        needed_flips = alt_run - 1
+        for start in range(len(signs) - needed_flips + 1):
+            window_signs = signs[start : start + needed_flips]
+            if np.all(window_signs != 0):
+                is_alternating = all(
+                    window_signs[k] != window_signs[k - 1] for k in range(1, len(window_signs))
+                )
+                if is_alternating:
+                    for idx in range(start, start + alt_run):
+                        rules_hit[idx].add(f"Rule 6: {alt_run} Alternating Up/Down")
+
+    # Rule 7: Consecutive points within 1-sigma of CL
+    if enabled_rules.get(7, False) and sigma > 0 and n_pts >= within_1s_run:
+        within_1s = np.abs(vals - center_line) <= sigma
+        for start in range(n_pts - within_1s_run + 1):
+            if np.all(within_1s[start : start + within_1s_run]):
+                for idx in range(start, start + within_1s_run):
+                    rules_hit[idx].add(f"Rule 7: {within_1s_run} Within 1σ of CL")
+
+    formatted = [sorted(list(s)) for s in rules_hit]
+    any_mask = np.array([len(s) > 0 for s in rules_hit], dtype=bool)
+    return formatted, any_mask
+
+
 def build_chart(
     labels,
     values,
@@ -81,17 +203,14 @@ def build_chart(
     upper_limit,
     title,
     y_axis_label,
+    violation_mask,
+    rule_labels,
     lower_label="LSL / LCL",
     upper_label="USL / UCL",
 ):
     values = np.asarray(values, dtype=float)
     labels = list(labels)
-
-    ooc_mask = np.zeros(len(values), dtype=bool)
-    if upper_limit is not None:
-        ooc_mask = ooc_mask | (values > upper_limit)
-    if lower_limit is not None:
-        ooc_mask = ooc_mask | (values < lower_limit)
+    violation_mask = np.asarray(violation_mask, dtype=bool)
 
     fig = go.Figure()
 
@@ -101,62 +220,78 @@ def build_chart(
             y=values,
             mode="lines+markers",
             name="Observed",
+            customdata=rule_labels,
+            hovertemplate="<b>%{x}</b><br>Value: %{y:.4f}<br>Rules: %{customdata}<extra></extra>",
             line=dict(color="#1D4ED8", width=2),
             marker=dict(size=7, color="#1D4ED8"),
         )
     )
 
-    if np.any(ooc_mask):
+    if np.any(violation_mask):
+        flagged_x = [labels[i] for i, flag in enumerate(violation_mask) if flag]
+        flagged_y = values[violation_mask]
+        flagged_rules = [rule_labels[i] for i, flag in enumerate(violation_mask) if flag]
         fig.add_trace(
             go.Scatter(
-                x=[labels[i] for i, flag in enumerate(ooc_mask) if flag],
-                y=values[ooc_mask],
+                x=flagged_x,
+                y=flagged_y,
                 mode="markers",
-                name="Out of Limits",
-                marker=dict(size=12, color="#DC2626", symbol="circle-open", line=dict(width=3)),
+                name="Rule Violation",
+                customdata=flagged_rules,
+                hovertemplate="<b>%{x}</b><br>Value: %{y:.4f}<br>Violation: %{customdata}<extra></extra>",
+                marker=dict(size=13, color="#DC2626", symbol="circle-open", line=dict(width=3)),
             )
         )
 
-    if upper_limit is not None:
-        fig.add_hline(
-            y=upper_limit,
-            line_dash="dash",
-            line_color="#DC2626",
-            annotation_text=f"{upper_label}: {upper_limit:.4f}",
-            annotation_position="top right",
-        )
-
-    if center_line is not None:
-        fig.add_hline(
-            y=center_line,
-            line_dash="solid",
-            line_color="#15803D",
-            annotation_text=f"CL: {center_line:.4f}",
-            annotation_position="top right",
-        )
-
-    if lower_limit is not None:
-        fig.add_hline(
-            y=lower_limit,
-            line_dash="dash",
-            line_color="#DC2626",
-            annotation_text=f"{lower_label}: {lower_limit:.4f}",
-            annotation_position="bottom right",
-        )
+    fig.add_hline(
+        y=upper_limit,
+        line_dash="dash",
+        line_color="#DC2626",
+        annotation_text=f"{upper_label}: {upper_limit:.4f}",
+        annotation_position="top right",
+    )
+    fig.add_hline(
+        y=center_line,
+        line_dash="solid",
+        line_color="#15803D",
+        annotation_text=f"CL: {center_line:.4f}",
+        annotation_position="top right",
+    )
+    fig.add_hline(
+        y=lower_limit,
+        line_dash="dash",
+        line_color="#DC2626",
+        annotation_text=f"{lower_label}: {lower_limit:.4f}",
+        annotation_position="bottom right",
+    )
 
     fig.update_layout(
         title=title,
         xaxis_title="Subgroup",
         yaxis_title=y_axis_label,
-        hovermode="x unified",
+        hovermode="closest",
         height=400,
         margin=dict(l=50, r=40, t=55, b=40),
     )
     return fig
 
 
-st.title("📊 X-bar & R Control Chart (Manual & Auto Limits)")
-st.caption("Apna process data table dein aur X-bar tatha R-bar dono ke liye apni limits (LSL/LCL, CL, USL/UCL) set karein.")
+def violations_table(labels: list[str], values: np.ndarray, rules_list: list[list[str]], metric_name: str) -> pd.DataFrame:
+    rows = []
+    for idx, r_names in enumerate(rules_list):
+        if r_names:
+            rows.append(
+                {
+                    "Subgroup": labels[idx],
+                    metric_name: round(float(values[idx]), 4),
+                    "Violated Rules": " | ".join(r_names),
+                }
+            )
+    return pd.DataFrame(rows)
+
+
+st.title("📊 X-bar & R Control Chart (Manual, Auto & 7 SPC Rules)")
+st.caption("Apna process data table dein, limits set karein, aur sabhi 7 SPC rules ke violations check karein.")
 
 with st.sidebar:
     st.header("1. Data Input")
@@ -232,6 +367,28 @@ with st.sidebar:
         ["Manual Limits (Custom)", "Auto-Calculated (SPC)", "Mixed (Custom per Chart)"],
     )
 
+    st.header("4. All 7 SPC Rules")
+    r1_on = st.checkbox("Rule 1: 1 point beyond limits", value=True)
+    r2_on = st.checkbox("Rule 2: Same side of CL", value=True)
+    same_side_run = st.slider("Rule 2 run length", min_value=7, max_value=9, value=9)
+    r3_on = st.checkbox("Rule 3: 6 points trending up/down", value=True)
+    r4_on = st.checkbox("Rule 4: 2 of 3 beyond 2σ (same side)", value=True)
+    r5_on = st.checkbox("Rule 5: 4 of 5 beyond 1σ (same side)", value=True)
+    r6_on = st.checkbox("Rule 6: 14 alternating up & down", value=True)
+    alt_run = st.slider("Rule 6 alternating length", min_value=12, max_value=15, value=14)
+    r7_on = st.checkbox("Rule 7: 15 within 1σ of CL", value=True)
+    within_1s_run = st.slider("Rule 7 within-1σ length", min_value=10, max_value=15, value=15)
+
+enabled_rules = {
+    1: r1_on,
+    2: r2_on,
+    3: r3_on,
+    4: r4_on,
+    5: r5_on,
+    6: r6_on,
+    7: r7_on,
+}
+
 if limit_mode == "Manual Limits (Custom)":
     use_manual_x = True
     use_manual_r = True
@@ -270,24 +427,79 @@ if x_lsl > x_usl:
 if r_lsl > r_usl:
     st.warning("Dhyaan dein: R-bar ka LSL/LCL, USL/UCL se bada hai.")
 
+x_rules, x_viol_mask = detect_all_7_rules(
+    x_bar,
+    x_lsl,
+    x_cl,
+    x_usl,
+    enabled_rules=enabled_rules,
+    same_side_run=same_side_run,
+    alt_run=alt_run,
+    within_1s_run=within_1s_run,
+)
+r_rules, r_viol_mask = detect_all_7_rules(
+    r_vals,
+    r_lsl,
+    r_cl,
+    r_usl,
+    enabled_rules=enabled_rules,
+    same_side_run=same_side_run,
+    alt_run=alt_run,
+    within_1s_run=within_1s_run,
+)
+
+x_hover = [", ".join(r) if r else "Normal" for r in x_rules]
+r_hover = [", ".join(r) if r else "Normal" for r in r_rules]
+
 m1, m2, m3, m4 = st.columns(4)
 m1.metric("X-bar CL", f"{x_cl:.4f}")
-m2.metric("X-bar Bounds", f"{x_lsl:.4f} to {x_usl:.4f}")
+m2.metric("X-bar Flagged Points", f"{int(np.sum(x_viol_mask))}")
 m3.metric("R-bar CL", f"{r_cl:.4f}")
-m4.metric("R-bar Bounds", f"{r_lsl:.4f} to {r_usl:.4f}")
+m4.metric("R-bar Flagged Points", f"{int(np.sum(r_viol_mask))}")
 
 st.plotly_chart(
-    build_chart(labels, x_bar, x_lsl, x_cl, x_usl, "X-bar Control Chart", "Subgroup Mean (X̄)"),
+    build_chart(
+        labels,
+        x_bar,
+        x_lsl,
+        x_cl,
+        x_usl,
+        "X-bar Control Chart",
+        "Subgroup Mean (X̄)",
+        x_viol_mask,
+        x_hover,
+    ),
     use_container_width=True,
 )
 st.plotly_chart(
-    build_chart(labels, r_vals, r_lsl, r_cl, r_usl, "R-bar Control Chart", "Subgroup Range (R)"),
+    build_chart(
+        labels,
+        r_vals,
+        r_lsl,
+        r_cl,
+        r_usl,
+        "R-bar Control Chart",
+        "Subgroup Range (R)",
+        r_viol_mask,
+        r_hover,
+    ),
     use_container_width=True,
 )
 
-ooc_x = (np.where((x_bar > x_usl) | (x_bar < x_lsl))[0] + 1).tolist()
-ooc_r = (np.where((r_vals > r_usl) | (r_vals < r_lsl))[0] + 1).tolist()
+st.subheader("🚨 Rule Violations Summary (Rules 1–7)")
+c_vx, c_vr = st.columns(2)
+with c_vx:
+    st.markdown("**X-bar Chart Violations**")
+    df_vx = violations_table(labels, x_bar, x_rules, "X-bar")
+    if df_vx.empty:
+        st.success("X-bar chart mein selected rules ke hisaab se koi violation nahi mila.")
+    else:
+        st.dataframe(df_vx, use_container_width=True, hide_index=True)
 
-st.subheader("📌 Out-of-Limits Summary")
-st.write(f"- **X-bar Out-of-Limits Subgroups:** `{ooc_x or 'None'}`")
-st.write(f"- **R-bar Out-of-Limits Subgroups:** `{ooc_r or 'None'}`")
+with c_vr:
+    st.markdown("**R-bar Chart Violations**")
+    df_vr = violations_table(labels, r_vals, r_rules, "R-bar")
+    if df_vr.empty:
+        st.success("R-bar chart mein selected rules ke hisaab se koi violation nahi mila.")
+    else:
+        st.dataframe(df_vr, use_container_width=True, hide_index=True)
