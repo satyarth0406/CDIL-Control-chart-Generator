@@ -5,7 +5,7 @@ Generates control chart based on input data.
  **Main features**
 - Accepts subgroup data from:
   - Built-in sample data
-  - CSV or Excel uploads
+  - CSV  uploads
   - A directly editable/pasteable table
 - Supports 2–10 numeric measurements per subgroup.
 - Calculates subgroup means and ranges.
