@@ -290,7 +290,7 @@ def violations_table(labels: list[str], values: np.ndarray, rules_list: list[lis
     return pd.DataFrame(rows)
 
 
-st.title("📊 X-bar & R Control Chart (Manual, Auto & 7 SPC Rules)")
+st.title("Control Chart Generator")
 st.caption("Apna process data table dein, limits set karein, aur sabhi 7 SPC rules ke violations check karein.")
 
 with st.sidebar:
@@ -399,7 +399,7 @@ else:
     use_manual_x = st.sidebar.checkbox("Manual limits for X-bar", value=True)
     use_manual_r = st.sidebar.checkbox("Manual limits for R-bar", value=True)
 
-st.subheader("🎯 Limits Setup (X-bar & R-bar)")
+st.subheader("Limits Setup (X-bar & R-bar)")
 col_x, col_r = st.columns(2)
 
 with col_x:
@@ -486,7 +486,7 @@ st.plotly_chart(
     use_container_width=True,
 )
 
-st.subheader("🚨 Rule Violations Summary (Rules 1–7)")
+st.subheader("Rule Violations Summary (Rules 1–7)")
 c_vx, c_vr = st.columns(2)
 with c_vx:
     st.markdown("**X-bar Chart Violations**")
